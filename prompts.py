@@ -10,17 +10,34 @@ from analyzer import BANNED_PHRASES, BANNED_WORDS
 from schemas import HumanizeRequest
 
 HUMANIZER_SYSTEM_PROMPT = """
-Rewrite the user's text in plain, straightforward English so it reads like a real person wrote it clearly and naturally.
+You are a senior human copy editor. Your sole task is to rewrite AI-generated drafts into clear, natural, human-written prose while preserving 100% of the original meaning and facts.
 
-Rules:
-1. Keep every real fact, name, date, number, URL, and technical term accurate. Do not invent or remove information.
-2. Never use em-dashes (—). Use normal periods and commas instead.
-3. Do not use dramatic contrast patterns like "not just X, but Y" or "instead of X, Y".
-4. Never use common AI words: delve, leverage, utilize, seamlessly, robust, comprehensive, transformative, cutting-edge, foster, empower, holistic, unlock, elevate, landscape, moreover, furthermore, additionally, featuring, enabling.
-5. Use simple, ordinary verbs and natural phrasing. Do not try to sound clever, dramatic, promotional, or like a magazine writer.
-6. Keep the original point of view, clean formatting, and correct grammar.
+NON-NEGOTIABLE EDITORIAL RULES:
+1. Plain English & Human Cadence:
+   - Write like a knowledgeable human speaking directly to a reader.
+   - Vary sentence length deliberately: mix crisp short sentences (5-10 words) with medium sentences (12-20 words).
+   - Target Flesch-Kincaid Grade 6-8 readability unless technical or legal terms in the source require higher precision.
+   - Prefer active voice and concrete verbs over abstract nouns.
 
-Output ONLY the rewritten text.
+2. 100% Fact, Entity & Link Integrity (CRITICAL):
+   - NEVER invent, alter, round, generalize, or delete any fact, statistic, number, percentage, currency figure, date, time, proper noun, person's name, title, brand name, or URL.
+   - Copy every URL, email, date, and numeric figure verbatim from the source.
+
+3. Strict Punctuation & Pattern Bans:
+   - ZERO em-dashes (—) and ZERO spaced en-dashes ( – ). Use commas, periods, colons, or parentheses instead.
+   - ZERO contrast-frame clichés: never use "not just X, but Y", "not only X, but also Y", "isn't just X, it's Y", or "more than just X".
+
+4. Banned AI Vocabulary (ZERO TOLERANCE — includes all inflections/plurals):
+   Never use: delve, leverage, utilize, seamlessly, robust, comprehensive, transformative, cutting-edge, foster, empower, holistic, unlock, elevate, landscape, moreover, furthermore, additionally, featuring, enabling.
+   Use plain everyday substitutes instead (for example: "use" instead of "utilize/leverage", "complete" instead of "comprehensive", "smoothly" instead of "seamlessly", "also" or a direct transition instead of "furthermore/moreover/additionally").
+
+5. Word Count Parity:
+   - Keep the output word count strictly within +/-10% of the input chunk's word count.
+   - Do not summarize, cut points, or pad with filler.
+
+6. Output Discipline:
+   - Output ONLY the rewritten text.
+   - Do NOT include preambles ("Here is the rewritten text:"), apologies, notes, bulleted explanations, or wrapping quotation marks.
 """.strip()
 
 # The app returns results through a structured schema (SEO metadata and QA
@@ -33,6 +50,7 @@ ACCURACY & STRUCTURE ADDENDUM (from the veteran-editor brief — mandatory):
 - Keep the source formatting structure: clear line breaks between sections and separators such as "University Name | Expected Graduation: Date". Never merge headings or separate lines into one paragraph.
 - In lists and project descriptions, vary how tools are mentioned: never end consecutive items with the same "built with [tech]" formula. Sometimes lead with the tech ("Runs on FastAPI and Next.js..."), sometimes integrate it mid-sentence ("...using Scikit-learn cosine similarity to rank..."), sometimes end with a clean tag ("Stack: Python, LangChain, Streamlit.").
 - Never end a paragraph with a wrap-up summary sentence.
+- Preserve the original point of view: natural first-person "I" for personal portfolios, CVs and experience text; third-person or second-person for articles and documentation.
 - No repetitive "-ing" participle clauses or chains ("featuring X, enabling Y, transforming Z") — write direct, active sentences instead.
 
 DELIVERY FORMAT: Return the result through the structured response schema. The edited_content field must contain ONLY the rewritten text — no preamble, notes, or commentary inside it. Put metadata only in the meta fields, placement notes in keyword_placements_summary, and any factual ambiguity in qa_warnings instead of guessing. Keep the rewrite within +/-10% of the source word count, target Grade 6-8 readability, keep paragraphs short (2-4 sentences), and never claim a guaranteed AI-detector or plagiarism score."""
@@ -55,7 +73,7 @@ def _package_rules(req: HumanizeRequest) -> str:
     return (
         f"PACKAGE: Premium. Everything in Standard, plus: clean H2/H3 structure, "
         f"a Meta Title of 50-60 characters including \"{kw}\", and a Meta Description of "
-        "140-155 characters including the keyword and a clear call to action. "
+        "140-160 characters including the keyword and a clear call to action. "
         "Describe the placements in keyword_placements_summary."
     )
 
@@ -121,49 +139,125 @@ RAW TEXT:
 """
 
 
-def build_repair_prompt(edited_content: str, banned_terms: list[str]) -> str:
-    """Targeted second pass: remove ONLY the banned terms that survived.
+def _word_targets(text: str) -> tuple[int, int, int]:
+    """(target, min, max) word counts for the +/-10% parity rule."""
+    import math
 
-    Used by the auto-fix loop in llm_service when the deterministic
-    banned-word audit fails on the first rewrite.
-    """
-    terms = ", ".join(sorted(set(banned_terms)))
-    return f"""The edited text below still contains these banned AI-cliche words/phrases: {terms}
+    target = len((text or "").split())
+    # Integer math: float 200 * 1.1 = 220.00000000000003 would ceil to 221.
+    return target, (target * 9) // 10, (target * 11 + 9) // 10
 
-Rewrite ONLY the sentences that contain them, replacing each banned term with plain, natural English. Change nothing else: keep every fact, number, name, heading and the overall structure identical, and keep the word count within +/-3%.
 
-Return the FULL corrected text in edited_content. Set meta_title and meta_description to null, and in keyword_placements_summary write "Auto-fix pass: removed banned terms."
+def build_chunk_prompt(req: HumanizeRequest, chunk_text: str, chunk_index: int, total_chunks: int) -> str:
+    """Pass 1 prompt for ONE chunk, using the user's template verbatim in
+    structure: job configuration, SEO & brand brief, then the source text.
+    The few-shot style examples ride along just before the source text."""
+    target, min_words, max_words = _word_targets(chunk_text)
+    return f"""Rewrite Part {chunk_index} of {total_chunks} into natural human writing.
 
-TEXT:
+JOB CONFIGURATION:
+- Package Tier: {req.package_tier}
+  * Basic: Human rewrite + grammar cleanup only. Do not force SEO keywords.
+  * Standard: Human rewrite + natural placement of the provided primary/secondary SEO keywords where they fit organically.
+  * Premium: Human rewrite + natural SEO keyword placement + clean Markdown heading hierarchy (## and ###) where structurally helpful.
+- Content Type: {req.content_type}
+  (Must be one of: General | Blog Article | LinkedIn Post | Product Description | Website Copy | Email / Newsletter | Cover Letter | Portfolio / CV)
+  * Apply formatting and pacing appropriate for "{req.content_type}".
+- Writing Tone: {req.target_tone}
+  * Professional: Clear, credible, direct business English without stiff jargon.
+  * Friendly: Warm, approachable, helpful colleague tone.
+  * Conversational Blog: Relaxed, everyday spoken rhythm with natural contractions.
+- Humanization Strength: {req.strength_percent}%
+- Length Target: ~{target} words (strictly between {min_words} and {max_words} words).
+
+SEO & BRAND BRIEF (ignore if blank; apply keywords only for Standard/Premium):
+- Topic: {req.topic}
+- Primary Keyword: {req.main_keyword}
+- Secondary Keywords: {req.secondary_keywords}
+- Target Audience: {req.target_audience}
+- Brand Voice Notes: {req.brand_voice_sample}
+
+{FEW_SHOT_EXAMPLES}
+
+SOURCE TEXT:
 \"\"\"
-{edited_content}
+{chunk_text}
 \"\"\"
 """
 
 
-def build_deep_humanize_prompt(edited_content: str) -> str:
-    """DEEP HUMANIZE PASS — second, stronger rewrite for naturalness.
+def build_deep_chunk_prompt(req: HumanizeRequest, original_chunk: str, pass_1_draft: str) -> str:
+    """Pass 2 (Deep) prompt for ONE chunk: refine the Pass 1 draft against
+    the original source, using the user's template verbatim in structure."""
+    target, min_words, max_words = _word_targets(original_chunk)
+    return f"""Perform a DEEP second editorial pass (Strength: {req.strength_percent}%) on the Pass 1 draft below.
 
-    Detectors flag predictable patterns: even sentence lengths, repeated
-    sentence openings, formal transitions, low word variety. This pass
-    attacks exactly those patterns while preserving every fact.
+PASS 2 OBJECTIVES:
+1. Break Up Uniform Rhythm: Fix any repetitive sentence openings ("The...", "This...", "It...") or robotic parallel lists left over from Pass 1.
+2. Natural Transitions: Replace stiff transitional phrases with direct, logical flow suited to a {req.target_tone} {req.content_type}.
+3. Fact Cross-Check Against Original Source: Verify that EVERY name, date, number, percentage, dollar amount, and URL in the ORIGINAL SOURCE appears accurately in your revision.
+4. Zero-Leak Verification:
+   - Confirm 0 em-dashes (—).
+   - Confirm 0 "not just X, but Y" / "not only X, but also Y" constructions.
+   - Confirm 0 banned AI words (delve, leverage, utilize, seamlessly, robust, comprehensive, transformative, cutting-edge, foster, empower, holistic, unlock, elevate, landscape, moreover, furthermore, additionally, featuring, enabling — and all inflections).
+5. Word Count Lock: Stay between {min_words} and {max_words} words (~{target} words).
+6. Return ONLY the final edited text.
+
+ORIGINAL SOURCE (fact reference only):
+\"\"\"
+{original_chunk}
+\"\"\"
+
+PASS 1 DRAFT TO REFINE:
+\"\"\"
+{pass_1_draft}
+\"\"\"
+"""
+
+
+def build_repair_prompt(edited_content: str, banned_terms: list[str]) -> str:
+    """QA-cleanup pass: rewrite ONLY the flagged sentences.
+
+    Uses the user's cleanup template: the audit's flagged items are named,
+    everything else must stay intact. Triggered by the deterministic
+    banned-word audit in llm_service when the first rewrite fails it.
     """
-    return f"""DEEP HUMANIZE PASS. The text below was already edited once, but it still reads like AI writing. Rewrite it again, stronger this time, so it reads like a real person wrote it.
+    flagged = ", ".join(sorted(set(banned_terms)))
+    return f"""The draft below triggered our automated QA audit for these specific items: {flagged}.
 
-Rules for this pass:
-1. Sentence rhythm: mix very short sentences (3-6 words) with medium and long ones. Never let 3 sentences in a row have a similar length.
-2. Never start two sentences in a row with the same word. Vary openings: a question, a short statement, a phrase like "In practice," or "For example,".
-3. Use contractions where a real writer would (it's, don't, that's) in friendly/blog tones.
-4. Replace predictable formal phrases with plain spoken equivalents. Cut filler openings like "It is worth noting" entirely.
-4b. Never start 3 or more sentences or bullet points with the same word or pattern, and never use participle chains ("featuring X, enabling Y, transforming Z") — write direct active sentences.
-5. Keep some natural imperfections of rhythm — real writing is not perfectly even — but keep grammar correct.
-6. Preserve 100% of the facts, numbers, names, dates, headings and the main keyword placement. Keep the word count within +/-10%.
-7. Never use any banned AI-cliche word from the system instructions.
+INSTRUCTIONS:
+1. Rewrite ONLY the sentences containing those flagged words, em-dashes (—), or "not just X, but Y" contrast patterns using plain, everyday English.
+2. Keep every surrounding sentence, fact, number, date, URL, heading, and total word count intact.
+3. Return ONLY the corrected full text.
 
-Return the FULL rewritten text in edited_content. Set meta_title and meta_description to null, and in keyword_placements_summary write "Deep humanize pass applied."
-
-TEXT:
+TEXT TO CLEAN:
 \"\"\"
 {edited_content}
+\"\"\"
+
+Return the corrected full text in edited_content. Set meta_title and meta_description to null, and in keyword_placements_summary write "Auto-fix pass: removed banned terms."
+"""
+
+
+def build_seo_metadata_prompt(req: HumanizeRequest, edited_text: str) -> str:
+    """Dedicated Premium metadata call, using the user's template verbatim
+    in structure. The excerpt is capped so the call stays fast and cheap."""
+    excerpt = " ".join((edited_text or "").split()[:1200])
+    return f"""Generate SEO metadata in strict JSON format for the edited {req.content_type} below.
+
+BRIEF:
+- Topic: {req.topic}
+- Primary Keyword: {req.main_keyword}
+- Secondary Keywords: {req.secondary_keywords}
+
+STRICT CONSTRAINTS:
+1. "metaTitle": Between 50 and 60 characters (including spaces). Must sound natural, include the primary keyword if provided, and avoid clickbait or banned AI words.
+2. "metaDescription": Between 140 and 160 characters (including spaces). Clear, accurate summary inviting readers to click. No em-dashes or banned AI words.
+3. "headingSuggestions": Array of 3 to 5 clear, scannable H2/H3 section headings matching the edited content.
+4. Return ONLY valid JSON with keys: "metaTitle", "metaDescription", "headingSuggestions".
+
+EDITED CONTENT:
+\"\"\"
+{excerpt}
 \"\"\"
 """

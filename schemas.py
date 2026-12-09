@@ -30,6 +30,8 @@ class HumanizeRequest(BaseModel):
     package_tier: PackageTier = "Basic"
     topic: str = Field(default="", max_length=300)
     main_keyword: str = Field(default="", max_length=200)
+    secondary_keywords: str = Field(default="", max_length=500)
+    strength_percent: int = Field(default=70, ge=0, le=100)
     target_tone: Tone = "Professional"
     target_audience: str = Field(default="General", max_length=200)
     content_type: ContentType = "General"
@@ -83,3 +85,19 @@ class EditedResult(BaseModel):
         default_factory=list,
         description="Any ambiguity, missing fact, or issue the editor noticed in the source text.",
     )
+    heading_suggestions: list[str] = Field(
+        default_factory=list,
+        description="Premium only: 3-5 suggested H2/H3 headings from the SEO metadata pass.",
+    )
+
+
+class SeoMetadataResult(BaseModel):
+    """Strict JSON returned by the dedicated SEO metadata call (Premium).
+
+    Field names match the required JSON keys exactly: metaTitle,
+    metaDescription, headingSuggestions.
+    """
+
+    metaTitle: str = ""
+    metaDescription: str = ""
+    headingSuggestions: list[str] = Field(default_factory=list)

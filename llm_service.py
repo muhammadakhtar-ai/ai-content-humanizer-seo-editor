@@ -23,8 +23,8 @@ from google.genai import errors, types
 from pydantic import ValidationError
 
 from analyzer import audit_banned
-from prompts import SYSTEM_PROMPT, build_deep_humanize_prompt, build_repair_prompt, build_user_prompt
-from schemas import CHUNK_WORDS, EditedResult, HumanizeRequest
+from prompts import SYSTEM_PROMPT, build_chunk_prompt, build_deep_chunk_prompt, build_repair_prompt, build_seo_metadata_prompt
+from schemas import CHUNK_WORDS, EditedResult, HumanizeRequest, SeoMetadataResult
 
 # Models shown in the UI — ONLY models that work for new API keys.
 # Google retired gemini-2.5-flash, gemini-2.5-pro and gemini-2.0-flash
@@ -142,15 +142,15 @@ def _parse_response(response: object) -> EditedResult:
 
 def _call_gemini(
     client: genai.Client, prompt: str, model: str, word_count: int = 900,
-    temperature: float = 0.6,
-) -> EditedResult:
+    temperature: float = 0.6, schema: type[EditedResult] | type[SeoMetadataResult] = EditedResult,
+):
     """One structured Gemini call with bounded retries and friendly errors."""
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
         temperature=temperature,  # 0.6 standard; 0.85 for the deep pass (more variety)
         max_output_tokens=output_budget(word_count),
         response_mime_type="application/json",
-        response_schema=EditedResult,
+        response_schema=schema,
         # NOTE: no thinking config on purpose. Gemini 3 models reject
         # the older thinking-budget setting with HTTP 400 (invalid
         # argument) — confirmed live 2026-12-07. Correct beats fast.
@@ -226,6 +226,7 @@ def humanize(
     total = len(chunks)
 
     edited_parts: list[str] = []
+    deep_applied = False
     first_result: EditedResult | None = None
     summaries: list[str] = []
     warnings: list[str] = []
@@ -237,8 +238,7 @@ def humanize(
     active_model = model
 
     for idx, chunk in enumerate(chunks, start=1):
-        chunk_req = req.model_copy(update={"raw_text": chunk})
-        prompt = build_user_prompt(chunk_req)
+        prompt = build_chunk_prompt(req, chunk, idx, total)
         if idx == 1:
             result = None
             failures: list[str] = []
@@ -282,6 +282,19 @@ def humanize(
                 )
         else:
             result = _call_gemini(client, prompt, active_model, word_count=len(chunk.split()))
+        if deep:
+            try:
+                refined = _call_gemini(
+                    client, build_deep_chunk_prompt(req, chunk, result.edited_content),
+                    active_model, word_count=len(chunk.split()), temperature=0.85,
+                )
+                if refined.edited_content.strip():
+                    result = result.model_copy(update={"edited_content": refined.edited_content})
+                    deep_applied = True
+            except HumanizerError:
+                warnings.append(
+                    "Deep pass could not run on one part; the standard edit was kept for that part."
+                )
         edited_parts.append(result.edited_content.strip())
         if first_result is None:
             first_result = result
@@ -296,28 +309,9 @@ def humanize(
         edited_content="\n\n".join(edited_parts),
         meta_title=first_result.meta_title,
         meta_description=first_result.meta_description,
-        keyword_placements_summary=" ".join(summaries),
+        keyword_placements_summary=(" ".join(summaries) + (" Deep humanize pass applied." if deep_applied else "")).strip(),
         qa_warnings=warnings,
     )
-
-    # --- Deep Humanize pass (optional, stronger second rewrite) -------------
-    if deep:
-        try:
-            deepened = _call_gemini(
-                client, build_deep_humanize_prompt(combined.edited_content), active_model,
-                word_count=len(combined.edited_content.split()), temperature=0.85,
-            )
-            if deepened.edited_content.strip():
-                combined = combined.model_copy(update={
-                    "edited_content": deepened.edited_content,
-                    "keyword_placements_summary": (
-                        combined.keyword_placements_summary + " Deep humanize pass applied."
-                    ).strip(),
-                })
-        except HumanizerError:
-            combined.qa_warnings.append(
-                "Deep humanize pass could not run; the standard edit was kept."
-            )
 
     # --- Auto-fix loop: one targeted repair if the audit fails --------------
     audit = audit_banned(combined.edited_content)
@@ -337,5 +331,26 @@ def humanize(
         except HumanizerError:
             combined.qa_warnings.append(
                 "Auto-fix pass could not run; some banned words may remain — see the audit tab."
+            )
+    # --- Premium: dedicated SEO metadata pass on the FINAL text ------------
+    if req.package_tier == "Premium":
+        try:
+            meta = _call_gemini(
+                client, build_seo_metadata_prompt(req, combined.edited_content),
+                active_model, word_count=len(combined.edited_content.split()),
+                temperature=0.4, schema=SeoMetadataResult,
+            )
+            updates = {}
+            if meta.metaTitle.strip():
+                updates["meta_title"] = meta.metaTitle.strip()
+            if meta.metaDescription.strip():
+                updates["meta_description"] = meta.metaDescription.strip()
+            if meta.headingSuggestions:
+                updates["heading_suggestions"] = [h.strip() for h in meta.headingSuggestions if h.strip()][:5]
+            if updates:
+                combined = combined.model_copy(update=updates)
+        except HumanizerError:
+            combined.qa_warnings.append(
+                "SEO metadata pass could not run; the standard metadata was kept."
             )
     return combined

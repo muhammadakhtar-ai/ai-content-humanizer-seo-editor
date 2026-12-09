@@ -175,7 +175,7 @@ def test_both_models_down_shows_real_detail(monkeypatch):
 
 def test_repair_prompt_and_long_request():
     prompt = build_repair_prompt("Some text with utilize in it.", ["utilize"])
-    assert "utilize" in prompt and "FULL corrected text" in prompt
+    assert "utilize" in prompt and "corrected full text" in prompt
     req = HumanizeRequest(raw_text="word " * 5000, content_type="Blog Article",
                           brand_voice_sample="I write short. Clear. Direct.")
     assert req.word_count == 5000  # v2 limit allows long jobs (chunked)
@@ -200,17 +200,19 @@ def test_no_thinking_config_in_call():
 
 def test_deep_humanize_pass(monkeypatch):
     import llm_service
-    from prompts import build_deep_humanize_prompt
+    from prompts import build_deep_chunk_prompt
 
-    prompt = build_deep_humanize_prompt("Some edited text.")
-    assert "DEEP HUMANIZE PASS" in prompt
-    assert "3-6 words" in prompt
+    req0 = HumanizeRequest(raw_text="Some short draft text here.")
+    prompt = build_deep_chunk_prompt(req0, "Some short draft text here.", "Pass one draft.")
+    assert "DEEP second editorial pass" in prompt
+    assert "PASS 2 OBJECTIVES" in prompt
+    assert "Pass one draft." in prompt
 
     seen_temps: list[float] = []
 
     def fake_call(client, prompt, model, *args, **kwargs):
-        seen_temps.append(kwargs.get("temperature", args[1] if len(args) > 1 else 0.6))
-        if "DEEP HUMANIZE PASS" in prompt:
+        seen_temps.append(kwargs.get("temperature", 0.6))
+        if "DEEP second editorial pass" in prompt:
             return EditedResult(edited_content="Deep result. Short. Then a longer, natural sentence follows here.")
         return EditedResult(edited_content="Standard edited text.")
 
@@ -274,25 +276,26 @@ def test_technical_writer_prompt_merged():
 def test_max_burstiness_prompt_merged():
     from prompts import SYSTEM_PROMPT
 
-    # v19 plain prompt superseded the v17 burstiness wording.
-    assert "plain, straightforward English" in SYSTEM_PROMPT
-    assert "dramatic contrast patterns" in SYSTEM_PROMPT
+    # The copy-editor prompt (2026-12-09) superseded the earlier wordings.
+    assert "Plain English & Human Cadence" in SYSTEM_PROMPT
+    assert "contrast-frame" in SYSTEM_PROMPT
 
 
 def test_few_shot_examples_wired():
-    from prompts import FEW_SHOT_EXAMPLES, build_user_prompt
+    from prompts import FEW_SHOT_EXAMPLES, build_chunk_prompt
     from schemas import HumanizeRequest
 
     assert "Most of my work goes into building AI apps" in FEW_SHOT_EXAMPLES
-    prompt = build_user_prompt(HumanizeRequest(raw_text="Draft text here."))
+    req = HumanizeRequest(raw_text="Draft text here.")
+    prompt = build_chunk_prompt(req, "Draft text here.", 1, 1)
     assert "EXAMPLES OF HOW TO REWRITE" in prompt
-    assert prompt.index("EXAMPLES OF HOW TO REWRITE") < prompt.index("RAW TEXT:")
+    assert prompt.index("EXAMPLES OF HOW TO REWRITE") < prompt.index("SOURCE TEXT:")
 
 
 def test_plain_prompt_and_examples_aligned():
     from prompts import FEW_SHOT_EXAMPLES, SYSTEM_PROMPT
 
-    assert "Never use em-dashes" in SYSTEM_PROMPT
+    assert "ZERO em-dashes" in SYSTEM_PROMPT
     # The examples must obey the same rules they teach.
     assert "—" not in FEW_SHOT_EXAMPLES
     assert "Instead of people" not in FEW_SHOT_EXAMPLES
@@ -323,8 +326,9 @@ def test_rule_seven_removed_at_user_order():
 
     # Removed 2026-12-07 at his explicit choice: exactly the 6-rule text.
     assert "Vary paragraph size slightly" not in SYSTEM_PROMPT
-    assert HUMANIZER_SYSTEM_PROMPT.startswith("Rewrite the user's text in plain, straightforward English")
-    assert "6. Keep the original point of view" in HUMANIZER_SYSTEM_PROMPT
+    assert HUMANIZER_SYSTEM_PROMPT.startswith("You are a senior human copy editor.")
+    assert "6. Output Discipline" in HUMANIZER_SYSTEM_PROMPT
+    assert "point of view" in SYSTEM_PROMPT.lower()  # POV rule lives in the addendum
 
 
 def test_patience_retry_respects_progress_contract(monkeypatch):
@@ -373,3 +377,46 @@ def test_all_content_types_are_schema_valid():
         assert req.content_type == content_type
     for guided in CONTENT_TYPE_GUIDANCE:
         assert guided in get_args(ContentType), f"{guided} has guidance but is not schema-valid"
+
+
+def test_chunk_prompt_template_and_targets():
+    from prompts import build_chunk_prompt
+
+    chunk = " ".join(["word"] * 200)
+    req = HumanizeRequest(raw_text=chunk, package_tier="Standard", main_keyword="ai tools",
+                          secondary_keywords="editing, seo", strength_percent=70)
+    prompt = build_chunk_prompt(req, chunk, 2, 3)
+    assert "Rewrite Part 2 of 3" in prompt
+    assert "Humanization Strength: 70%" in prompt
+    assert "~200 words (strictly between 180 and 220 words)" in prompt
+    assert "Secondary Keywords: editing, seo" in prompt
+    assert "{chunk_text}" not in prompt and "{strength}" not in prompt
+
+
+def test_seo_metadata_premium_pass(monkeypatch):
+    import llm_service
+    from schemas import SeoMetadataResult
+
+    def fake_call(client, prompt, model, *args, **kwargs):
+        if kwargs.get("schema") is SeoMetadataResult:
+            return SeoMetadataResult(
+                metaTitle="AI Tools for Writers Who Edit Fast Daily",
+                metaDescription="Learn how simple AI tools help writers edit drafts faster, keep facts accurate, and publish clean content readers trust. Read the full guide today.",
+                headingSuggestions=["Why Writers Use AI Tools", "Editing With AI Tools"],
+            )
+        return EditedResult(edited_content="Clean edited text.")
+
+    monkeypatch.setattr(llm_service, "_call_gemini", fake_call)
+    monkeypatch.setattr(llm_service.genai, "Client", lambda api_key: object())
+    req = HumanizeRequest(raw_text="Some short draft text.", package_tier="Premium", main_keyword="ai tools")
+    out = llm_service.humanize(req, api_key="test-key")
+    assert out.meta_title == "AI Tools for Writers Who Edit Fast Daily"
+    assert out.heading_suggestions == ["Why Writers Use AI Tools", "Editing With AI Tools"]
+
+
+def test_contrast_frame_phrases_audited():
+    from analyzer import audit_banned
+
+    audit = audit_banned("This is more than just a tool, and it helps not only writers but editors.")
+    assert audit.hits.get("more than just", 0) >= 1
+    assert audit.hits.get("not only", 0) >= 1

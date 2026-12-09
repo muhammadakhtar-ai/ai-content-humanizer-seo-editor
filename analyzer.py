@@ -42,6 +42,8 @@ BANNED_PHRASES: list[str] = [
     "practical exposure",
     "beyond prototypes",
     "manageable steps",
+    # Contrast-frame cliches (copy-editor prompt, 2026-12-09):
+    "not only", "not just", "isn't just", "isnt just", "more than just",
     "committed to excellence",
     "bridging the gap",
     "in todays rapidly evolving world",

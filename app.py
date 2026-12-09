@@ -414,6 +414,7 @@ with st.container(border=True):
             target_audience = st.text_input("Target Audience", value="General", placeholder="General / B2B / Beginners")
             brand_voice = st.text_area("Brand voice sample (optional)", height=80,
                                        placeholder="Paste 2-3 sentences of the client's own writing to match its voice.")
+            secondary_keywords = st.text_input("Secondary Keywords (optional)", placeholder="e.g. content editing, ai writing tools")
 
     st.markdown("#### Writing Preferences")
     p1, p2, p3 = st.columns(3)
@@ -444,6 +445,7 @@ with st.container(border=True):
                     package_tier=package_tier, topic=topic, main_keyword=main_keyword,
                     target_tone=tone, target_audience=target_audience or "General",
                     content_type=content_type, brand_voice_sample=brand_voice or "",
+                    secondary_keywords=secondary_keywords or "", strength_percent=strength_value,
                     raw_text=raw_text,
                 )
             except ValidationError as exc:
@@ -592,11 +594,15 @@ if result is not None and request is not None:
             meta_title = result.meta_title or ""
             meta_desc = result.meta_description or ""
             st.text_input(f"Meta Title ({len(meta_title)} / 50–60 chars)", value=meta_title)
-            st.text_area(f"Meta Description ({len(meta_desc)} / 140–155 chars)", value=meta_desc, height=90)
+            st.text_area(f"Meta Description ({len(meta_desc)} / 140–160 chars)", value=meta_desc, height=90)
             if meta_title and not 50 <= len(meta_title) <= 60:
                 st.warning("Meta title is outside the 50–60 character target.")
-            if meta_desc and not 140 <= len(meta_desc) <= 155:
-                st.warning("Meta description is outside the 140–155 character target.")
+            if meta_desc and not 140 <= len(meta_desc) <= 160:
+                st.warning("Meta description is outside the 140–160 character target.")
+            if getattr(result, "heading_suggestions", None):
+                st.write("**Suggested headings (H2/H3):**")
+                for _h in result.heading_suggestions:
+                    st.write(f"- {_h}")
             if request.main_keyword.strip():
                 slug = "-".join(request.main_keyword.lower().split())
                 st.write(f"**Suggested URL slug:** `/{slug}/`")
